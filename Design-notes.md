@@ -1,5 +1,3 @@
-# Design notes
-
 Here's some ideas about how I (@stedolan) want Crowbar to end up,
 formed mostly from discussions with co-conspirator @yomimono and
 [Hypothesis](http://hypothesis.works) author @DRMacIver, reading

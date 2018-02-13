@@ -114,7 +114,7 @@ not obvious how best to define "small" and calculate p.
 An extreme solution to this problem is to check the small cases first:
 spend the first K tests exhaustively checking all of the small cases,
 then only generate big cases afterward (see
-[SmallCheck and the very cool Lazy Smallcheck](http://people.irisa.fr/Thomas.Genet/ACF/BiblioIsabelle/exhaustiveQuickcheck.pdf).
+[SmallCheck and the very cool Lazy Smallcheck](http://people.irisa.fr/Thomas.Genet/ACF/BiblioIsabelle/exhaustiveQuickcheck.pdf)).
 I don't think this is the right approach, though: sometimes there are
 bugs that only show up on large examples, but show up on a decent
 proportion of large examples. Waiting until you've exhausted the small
@@ -239,32 +239,286 @@ a test case, and more importantly about O(log n) extra space to store
 the mutated test case on the queue, instead of O(n) if we were storing
 the testcase in their entirety.
 
-## [below here, still being written]
-
-## Shrinking testcases
-
-  - once again, do what Hypothesis does
-
 ## Instrumentation and coverage information
 
-  - hypothesis doesn't do this, so let's steal from afl-fuzz instead
+The main difference between Crowbar and other Quickcheck-like systems
+is that Crowbar uses coverage instrumentation to guide the search for
+failing testcases. This extra information informs Crowbar where edge
+cases in the code under test are, guiding testing toward tricky and
+possibly-buggy parts of the code.
 
-  - use instrumentation info to determine which test cases to add to the queue
+The instrumentation is based on `afl-fuzz`'s instrumentation for
+C. Roughly, this generates a random number at compile time for each
+conditional branch target (e.g. each function, each case of a `match`,
+each side of an `if`, etc.). Every time one of these targets is hit,
+the instrumentation uses a hash of the current and previous target to
+update a slot in a hash table (see [lcamtuf's
+docs](http://lcamtuf.coredump.cx/afl/technical_details.txt) for more
+details). From Crowbar's point of view, the useful part is that after
+running a test case, we get a bitmap with some bits set corresponding
+to parts of the program that were exercised: if bits are set that were
+not set by previous test cases, then we've found a test case that
+triggers a previously-unexercised path.
 
-  - genetic algorithm, but optimising for population diversity (trying
-    to make a corpus that covers everything with simple testcases)
-    rather than individual fitness (trying to make a single testcase
-    that covers all behaviour). see `top_rated` in `afl-fuzz.c`.
+The `master` branch of Crowbar uses `afl-fuzz` directly to generate
+testcase. `afl-fuzz` passes bitstrings to be parsed by Crowbar and
+retrieves instrumentation results. This was easy to implement and gave
+promising results, but is not efficient. The major issue is
+the poor mutation strategy (described above), since `afl-fuzz` knows
+nothing about the structure of test cases and must re-derive their
+boundaries on each mutation. It's surprisingly good at this: faster
+than I'd expect, but slower than it could be. Additionally, there are
+some overheads in the IPC between the separate `afl-fuzz` and Crowbar
+processes.
 
-  - while fuzzing, keep track of which paths are common and which are rare
+So, the fuzzing algorithm looks roughly like this:
 
-  - using this info, try to ensure that each test we do has approximately equal
-probability of finding a new path (or, ensure "energy is
-inversely proportional to the density of the stationary distribution")
+    *  q := a queue with a single small test case
+    *  N times {
+    *    let t = remove item from q
+    *    M times {
+    *      let t' = mutate t
+           if t' fails {
+             print t
+           }
+    *      if t' did something new {
+    *        add t' to q
+    *      }
+    *    }
+    *  }
+
+In the `master` branch, the lines marked `*` are done in the
+`afl-fuzz` process. In the `hype` branch, all of this is in OCaml,
+which lets us play with alternatives to the core fuzzing algorithm.
+This is still being hacked on, but so far is taking ~10x fewer tests
+to find interesting behaviours than the `master` branch. There are a
+few variants of the core algorithm, that live in `src/fuzz.ml`.
+
+None of these are particularly optimised, so they sometimes lose to
+`afl-fuzz` in time-to-bug. So far, I'm working on optimising
+`#execs`-to-bug. I don't think it'll be too hard to optimise the
+runtime later, since there's quite a bit of low-hanging fruit here.
+
+### `quickcheck`
+
+This one is simple random testing, ignoring instrumentation. It's
+there for comparison purposes.
+
+### `fuzz`
+
+This is a straight implementation of the pseudocode above, with `M=3`
+and `N` infinite (looping until it finds a bug or someone hits
+`Ctrl-C`). Despite the lack of clever processing of instrumentation,
+it performs quite well, easily beating `master` on `xmldiff` but not
+on `charrua`. Generally, it seems that the impact of being smarter
+than `afl-fuzz` in mutating testcases outweighs the impact of being
+stupider than `afl-fuzz` in processing instrumentation.
+
+### `mcmc_fuzz`
+
+This is a more speculative algorithm, based on Markov chain Monte
+Carlo methods. The high-level idea is that Crowbar is trying to
+compute the exit code of the test, averaged over all possible
+inputs. If the test always passes, then the average exit code is `0`,
+but if it sometimes fails then the average is bigger than `0`.
+
+It's inspired by some comments of [Böhme et
+al.](https://www.comp.nus.edu.sg/~mboehme/paper/CCS16.pdf) on viewing
+fuzzing as a Markov process. Roughly, some code paths (e.g. parser
+error handling) are much more likely to be triggered by uniform random
+testcases than others. For good testing, we want a mostly-uniform
+distribution on code paths, which we can achieve by adjusting the
+distribution of test cases so that the ones that trigger common code
+paths are generated less frequently than those that trigger edge
+cases.
+
+`mcmc_fuzz` uses (a slightly dubious version of...) the Metropolis-Hastings
+algorithm. The idea is that we have a function that computes how
+interesting a test case is. In the belief that bugs are more likely to
+occur on interesting testcases, we want to construct an infinite
+sequence of random testcases drawn from a distribution proportional to
+interest (where a testcase that's twice as interesting is twice as
+likely to be chosen).
+
+The M-H algorithm constructs such a sequence (under certain conditions)
+and is surprisingly simple to implement. The state of the algorithm is
+a testcase T, and mutates this testcase to produce a testcase T'. If
+T' is more interesting than T, then it unconditionally switches to
+T'. Otherwise, it switches to T' with probability
+(interest(T')/interest(T)).
+
+The interest function that `mcmc_fuzz` uses is based on a cumulative
+count of the number of times each instrumentation bit has previously
+been triggered. The interest of a testcase T is `1/r`, where `r` is
+the number of times that the rarest instrumentation bit triggered by
+`T` has occurred.
+
+There are a couple of theoretical issues with this approach:
+
+  - the variant of Metropolis-Hastings implemented assumes that the
+    mutation distribution is symmetric: the probability of mutating T
+    to T' should be equal to the probability of mutating T' to T. This
+    is true if T and T' have the same size, but not if one is bigger
+    (it's easier to go from a smaller testcase to a bigger testcase
+    than the reverse, because there are more options to mutate a
+    bigger one). MH can handle certain asymmetric mutation
+    distributions, but there's a correction factor to apply which is
+    missing at the moment.
+    
+  - since the cumulative instrumentation counts are updated after each
+    test, the interest function keeps changing. I think this shouldn't
+    affect stability, because it has a negative feedback effect: if it
+    spends too long exploring a certain part of the program, it will
+    underestimate how interesting those parts are until it's explored
+    other parts equally thoroughly. Still, I don't know how to prove
+    this.
+
+  - the rate at which it occurs is not the best model for how
+    interesting a bit is, and counting the occurrences is not the best
+    estimator of this rate. A better approach would be to do Bayesian
+    inference to update the interest rates for each bit, rather than a
+    cumulative count.
+
+Still, the hacked version that's there performs surprisingly well
+(better than `quickcheck`, worse than `fuzz`), considering that it has
+no queue and keeps almost no state.  The main problem is that it
+regularly forgets about really interesting test cases. I think this
+problem is fundamental, but it might be worth coming back to this one
+eventually, or integrating it into another approach.
+
+### `corpus_fuzz`
+
+This one uses an algorithm closer to that of `fuzz`, but is based on
+the interest function of `mcmc_fuzz`. The idea is that perhaps it's
+not a great to enqueue only the *first* testcase that triggers a new
+instrumentation point, as `afl-fuzz` and `fuzz` do, since it's not
+necessarily the most interesting. Instead, `corpus_fuzz` starts with a
+corpus of one test case, and each step it mutates every entry in the
+corpus some number of times, and collects all of the mutations as the
+next corpus.
+
+The number of times each entry is mutated is proportional to the
+interest of that entry. Some entries get mutated 0 times, which is the
+same as removing them from the corpus, so the corpus does not grow
+infinitely. The effect of this is that if many testcase triggering the
+same new bit are found on the same cycle, then they all get run in the
+next cycle, not just the first. The effort allocated to the new bit is
+spread over all of the testcases.
+
+There is a slight complication in how the mutation counts are
+computed. The interest is a float, and naively rounding it to an
+integer might discard interesting test cases: if there are 100 test
+cases that hit some bit, and that bit is interesting enough to be
+fuzzed 40 times, then each test case should be fuzzed on average 0.4
+times, which rounds to 0. Instead of normal rounding, the computation
+uses *random rounding*: a number ending in .4 is rounded up with 40%
+probability and down with 60% probability. This means that about 40%
+of test cases with mutation count 0.4 will be mutated once.
+
+To avoid ever forgetting about an instrumentation bit, `corpus_fuzz`
+keeps a table of the shortest testcase found so far that hits any
+given bit. If the new corpus does not contain something which hits a
+previously-hit bit, then the shortest testcase that did from the
+previous corpus is copied over verbatim.
+
+This strategy usually beats `fuzz`, but sometimes gets into an
+annoying steady state, where it hasn't found new bits and the
+keep-shortest-testcase mechanism ends up copying the previous corpus
+in its entirety. It can spend a long time in this state, since it
+keeps fuzzing the same testcases over and over again.
+
+### `qcorpus_fuzz`
+
+This one is the same algorithm as `corpus_fuzz`, but implemented using
+a continuous queue rather than batch-processing the entire
+corpus. It's similar in `#execs`-to-bug as `corpus_fuzz`, but
+generally better in time-to-bug since some of the batch-processing was
+quite expensive.
+
+I'm playing with an alternative means of avoiding forgetting
+instrumentation bits. So far it seems to get stuck in a steady state
+less, but much more testing is needed.
+
+### `pqcorpus_fuzz`
+
+When testing `charrua` with `qcorpus_fuzz`, I noticed something quite
+stupid happening: when the algorithm finds a new interesting testcase,
+it gets added to the queue. Despite the fact that the algorithm
+considers the new testcase more interesting than anything else in the
+queue, it has to wait for the entire queue to be processed before
+getting another go.
+
+So, `pqcorpus_fuzz` is the same algorithm as `qcorpus_fuzz`, but the
+queue is a priority queue (using
+[`psq`](https://github.com/pqwy/psq)), so that it always fuzzes the
+most interesting test case first. Since interest is based on
+occurrence count, fuzzing an interesting testcase makes that testcase
+less interesting, so this does eventually move down through the
+queue. However, it exploits new finds much faster than the queue-based
+approaches. More testing!
+
+### more ideas
+
+
+**Simulated annealing**
+
+The amount that testcase are mutated by, and the amount of time spent
+fuzzing the corpus in total, are currently more-or-less constant
+throughout fuzzing for each strategy. It would probably be better to
+do something like simulated annealing, so that we spend more time
+making smaller changes after we've fuzzed for a long time.
+
+**Distribution smoothing**
+
+The time-to-bug in Quickcheck is exponentially distributed: If you've
+run QuickCheck for 1 second, and it hasn't found a bug, then the
+expected time for it to find a bug is the same as if it had never
+run. Having passed previous tests makes it neither more nor less
+likely to find a bug soon.
+
+Ideally, smarter fuzzing approaches should do better than exponential:
+if the fuzzer hasn't found the bug in the first second, then that
+means it's already ruled out some uninteresting behaviour, and is more
+likely to find the bug in the next 10 seconds than it was originally,
+because it has a smaller space to search. However, they sometimes seem
+worse than exponential, by ruling out parts of the search space that
+do actually contain a bug (see e.g. the insane variance of the `uunf`
+test in the original Crowbar paper).
+
+If we can't make fuzzing always better than exponential, we can cheat:
+after a certain amount of fuzzing, we can start a new fuzzer with
+blank state, and run it independently, occasionally transferring
+interesting testcases from the new to the old fuzzer. For an ideal
+fuzzer, this will only make things worse, but for a non-ideal fuzzer
+the downside is bounded and the upside is not.
+
+**Tree splicing**
+
+The `hype` branch currently supports a cool data structure for test
+cases, tagging each component by the generator that built it. The idea
+is that we can splice together interesting test cases in a
+type-preserving way, mixing up testcases but matching data to
+generators properly. This isn't really exploited by the current code,
+though.
 
 [AFL-fuzz, Zalewski/lcamtuf, 2013-](http://lcamtuf.coredump.cx/afl/)
 
 [Coverage-based Greybox Fuzzing as Markov Chain, Böhme, Pham, Roychoudhury, 2016](https://www.comp.nus.edu.sg/~mboehme/paper/CCS16.pdf)
+
+[Metropolis-Hastings algorithm](https://en.wikipedia.org/wiki/Metropolis%E2%80%93Hastings_algorithm)
+
+## [below here, still being written]
+
+## Shrinking testcases
+
+When a bug is found, the first-discovered failing testcase is not
+necessarily the shortest or simplest, so most QuickCheck-like systems
+provide some means to *shrink* failing testcases.
+
+
+
+  - once again, do what Hypothesis does
+
 
 ## CI and code changes
 

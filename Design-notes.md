@@ -390,7 +390,7 @@ eventually, or integrating it into another approach.
 
 This one uses an algorithm closer to that of `fuzz`, but is based on
 the interest function of `mcmc_fuzz`. The idea is that perhaps it's
-not a great to enqueue only the *first* testcase that triggers a new
+not a great idea to enqueue only the *first* testcase that triggers a new
 instrumentation point, as `afl-fuzz` and `fuzz` do, since it's not
 necessarily the most interesting. Instead, `corpus_fuzz` starts with a
 corpus of one test case, and each step it mutates every entry in the
@@ -400,9 +400,9 @@ next corpus.
 The number of times each entry is mutated is proportional to the
 interest of that entry. Some entries get mutated 0 times, which is the
 same as removing them from the corpus, so the corpus does not grow
-infinitely. The effect of this is that if many testcase triggering the
+infinitely. The effect is that if many testcases triggering the
 same new bit are found on the same cycle, then they all get run in the
-next cycle, not just the first. The effort allocated to the new bit is
+next cycle. The effort allocated to the new bit is
 spread over all of the testcases.
 
 There is a slight complication in how the mutation counts are
